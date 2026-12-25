@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "pod-review-studio",
+  "name": "POD 审片台",
+  "version": "0.3.1",
+  "description": "V3 专业三栏审片工作台（对标 Frame.io / Kitsu / Linear）：支持本机与 Tailscale 远程全 HTTP 审片、面板内一键切换与测速 Studio URL、分组素材导航树、按产品树状分层竞品选择器与内容级排重、TikTok/Meta 安全区透明蒙版、1×/2×/4× 画布平移缩放、0–3s Hook A/B 循环、时间轴打点评论轨、双片同步对比、QC 体检面板与避坑记忆闭环。",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "pod-review-studio",
+        "title": "POD 审片台",
+        "icon": "play",
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "settings": [
+      {
+        "key": "studioUrl",
+        "title": "Review Studio URL",
+        "description": "Review Studio V2/V3 服务地址，默认本机 http://127.0.0.1:8765，支持远程 Tailscale 地址（如 http://100.96.177.5:8765）。",
+        "type": "string",
+        "default": "http://127.0.0.1:8765",
+        "placeholder": "http://127.0.0.1:8765"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
