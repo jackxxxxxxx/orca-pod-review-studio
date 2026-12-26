@@ -1,15 +1,28 @@
 import { iconSvg } from './icons'
-import type {
-  ArtifactPaths,
-  BatchIntel,
-  DecisionRecord,
-  DedupStats,
-  DefectCatalogItem,
-  MemoryAnalysis,
-  ReviewItem,
-  SafeZonePreset,
-  SkillProposal,
-  Verdict
+import {
+  BlobUrlSlotTracker,
+  MEDIA_LRU_MAX_BYTES,
+  MEDIA_LRU_MAX_ITEMS,
+  MediaLoadAbortedError,
+  MediaLruCache,
+  fetchMediaChunksParallel,
+  mediaCacheKey,
+  pickNextPrefetchVideos,
+  runSharedLeasedBlobLoad,
+  type ArtifactPaths,
+  type BatchIntel,
+  type DecisionRecord,
+  type DedupStats,
+  type DefectCatalogItem,
+  type LeasedMediaEntry,
+  type MediaCacheEntry,
+  type MediaQuality,
+  type MemoryAnalysis,
+  type ReviewItem,
+  type SafeZonePreset,
+  type SharedInflightRecord,
+  type SkillProposal,
+  type Verdict
 } from './protocol'
 import {
   QUICK_ISSUE_PRESETS,
@@ -40,6 +53,8 @@ import {
 } from './studio-logic'
 
 const CHUNK_BYTES = 512 * 1024
+const ACTIVE_CHUNK_CONCURRENCY = 4
+const PREFETCH_NEXT_COUNT = 3
 const SPEEDS = [0.5, 1.0, 1.5, 2.0] as const
 const SAFE_ZONE_ORDER: SafeZonePreset[] = ['off', 'tiktok', 'meta']
 const REVIEWER_STORAGE_KEY = 'reviewerName'
@@ -89,6 +104,9 @@ interface StudioState {
 
   loadEpoch: number
   urlPopoverOpen: boolean
+  mediaQuality: MediaQuality
+  mediaQualityUserOverridden: boolean
+  lastUrlWasLocal: boolean | null
 }
 
 const state: StudioState = {
@@ -132,12 +150,67 @@ const state: StudioState = {
   compareMutedB: false,
 
   loadEpoch: 0,
-  urlPopoverOpen: false
+  urlPopoverOpen: false,
+  mediaQuality: 'original',
+  mediaQualityUserOverridden: false,
+  lastUrlWasLocal: null
 }
 
-// Media blob cache & deduplicated in-flight loaders
-const blobUrlCache = new Map<string, string>()
-const inflightMedia = new Map<string, Promise<string>>()
+// LRU Media blob cache (<= 12 items, <= 40 MiB, keyed by absPath::quality) & refcounted slot tracker
+type MediaDeckSlot = 'single' | 'compareA' | 'compareB'
+
+const blobSlotTracker = new BlobUrlSlotTracker<MediaDeckSlot>({
+  onRevoke: (url) => {
+    URL.revokeObjectURL(url)
+  },
+  isCached: (url) => mediaLruCache.hasValue(url)
+})
+
+const mediaLruCache = new MediaLruCache<string>({
+  maxItems: MEDIA_LRU_MAX_ITEMS,
+  maxBytes: MEDIA_LRU_MAX_BYTES,
+  onEvict: (entry) => {
+    blobSlotTracker.releaseIfUnused(entry.value)
+  }
+})
+const inflightActiveMedia = new Map<string, SharedInflightRecord>()
+const desiredActiveCacheKeys: { single: string; compareA: string; compareB: string } = {
+  single: '',
+  compareA: '',
+  compareB: ''
+}
+let mediaRequestSeq = 0
+function nextMediaRequestId(prefix: 'active' | 'prefetch'): string {
+  mediaRequestSeq += 1
+  return `${prefix}_${mediaRequestSeq}_${Date.now()}`
+}
+function notifyWorkerAbort(requestId: string): void {
+  if (!requestId) return
+  void orca.plugin.request('review.mediaAbort', { requestId }, { timeoutMs: 2000 }).catch(() => {})
+}
+function isCacheKeyStillDesired(key: string): boolean {
+  return (
+    desiredActiveCacheKeys.single === key ||
+    desiredActiveCacheKeys.compareA === key ||
+    desiredActiveCacheKeys.compareB === key
+  )
+}
+function abortUndesiredInflightActive(): void {
+  for (const [k, entry] of inflightActiveMedia.entries()) {
+    if (!isCacheKeyStillDesired(k)) {
+      entry.controller.abort()
+      notifyWorkerAbort(entry.requestId)
+      inflightActiveMedia.delete(k)
+    }
+  }
+}
+function abortAllInflightActive(): void {
+  for (const entry of inflightActiveMedia.values()) {
+    entry.controller.abort()
+    notifyWorkerAbort(entry.requestId)
+  }
+  inflightActiveMedia.clear()
+}
 const measuredMediaDims = new Map<string, { width: number; height: number; duration?: number }>()
 const decisionQueues = new Map<string, Promise<void>>()
 
@@ -153,6 +226,22 @@ let panOriginY = 0
 let activeMediaLoadToken = 0
 let compareLoadTokenA = 0
 let compareLoadTokenB = 0
+let activeMediaLoadCount = 0
+let prefetchGeneration = 0
+let prefetchAbortController: AbortController | null = null
+let activePrefetchRequestId = ''
+
+function cancelBackgroundPrefetch(): void {
+  prefetchGeneration += 1
+  if (prefetchAbortController) {
+    prefetchAbortController.abort()
+    prefetchAbortController = null
+  }
+  if (activePrefetchRequestId) {
+    notifyWorkerAbort(activePrefetchRequestId)
+    activePrefetchRequestId = ''
+  }
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id)
@@ -215,6 +304,7 @@ const stageGroupBadge = byId<HTMLElement>('stageGroupBadge')
 const stageSkuBadge = byId<HTMLElement>('stageSkuBadge')
 const stagePlatBadge = byId<HTMLElement>('stagePlatBadge')
 const stageSpecs = byId<HTMLElement>('stageSpecs')
+const btnQualityToggle = byId<HTMLButtonElement>('btnQualityToggle')
 const btnModeSingle = byId<HTMLButtonElement>('btnModeSingle')
 const btnModeCompare = byId<HTMLButtonElement>('btnModeCompare')
 
@@ -361,11 +451,65 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
 }
 
 function clearMediaCache(): void {
-  inflightMedia.clear()
-  for (const url of blobUrlCache.values()) {
-    URL.revokeObjectURL(url)
+  cancelBackgroundPrefetch()
+  abortAllInflightActive()
+  desiredActiveCacheKeys.single = ''
+  desiredActiveCacheKeys.compareA = ''
+  desiredActiveCacheKeys.compareB = ''
+  blobSlotTracker.clearAll()
+  mediaLruCache.clear()
+}
+
+function getProtectedCacheKeys(): Set<string> {
+  return blobSlotTracker.getProtectedKeys()
+}
+
+function getEffectiveMediaQuality(item: ReviewItem): MediaQuality {
+  return isImageMedia(item) ? 'original' : state.mediaQuality
+}
+
+function updateQualityToggleUI(): void {
+  const isPreview = state.mediaQuality === 'preview'
+  btnQualityToggle.textContent = isPreview ? '⚡ 极速预览' : '🎬 原片画质'
+  btnQualityToggle.classList.toggle('quality-preview', isPreview)
+  btnQualityToggle.classList.toggle('quality-original', !isPreview)
+  btnQualityToggle.setAttribute('aria-pressed', String(isPreview))
+  btnQualityToggle.title = isPreview
+    ? '当前：⚡ 极速预览（540p 轻量代理，远程秒开）· 点击切回 1080p 原片画质'
+    : '当前：🎬 原片画质（1080p 原始母带）· 点击切换 540p 极速预览'
+}
+
+function syncDefaultQualityForUrl(url: string): void {
+  const isLocal = isLocalStudioUrl(url)
+  if (!state.mediaQualityUserOverridden || state.lastUrlWasLocal !== isLocal) {
+    state.mediaQuality = isLocal ? 'original' : 'preview'
+    state.mediaQualityUserOverridden = false
   }
-  blobUrlCache.clear()
+  state.lastUrlWasLocal = isLocal
+  updateQualityToggleUI()
+}
+
+function toggleMediaQuality(): void {
+  state.mediaQuality = state.mediaQuality === 'preview' ? 'original' : 'preview'
+  state.mediaQualityUserOverridden = true
+  cancelBackgroundPrefetch()
+  updateQualityToggleUI()
+
+  const label =
+    state.mediaQuality === 'preview'
+      ? '⚡ 极速预览（540p 轻量代理）'
+      : '🎬 原片画质（1080p 原始母带）'
+  showToast(`已切换：${label}`)
+
+  const active = getActiveItem()
+  if (state.mode === 'compare') {
+    if (state.compareLeftRelPath) void loadCompareDeck('A', state.compareLeftRelPath)
+    if (state.compareRightRelPath) void loadCompareDeck('B', state.compareRightRelPath)
+  } else if (active && !isImageMedia(active)) {
+    void loadSingleStageMedia(active)
+  } else {
+    scheduleNextVideosPrefetch()
+  }
 }
 
 function getActiveItem(): ReviewItem | null {
@@ -462,6 +606,7 @@ function hydrateStaticChrome(): void {
   updatePlayPauseIcons()
   updateMuteIcons()
   updateSafeZoneButton()
+  updateQualityToggleUI()
 }
 
 function updatePlayPauseIcons(): void {
@@ -662,67 +807,184 @@ function setConnectionStatus(mode: 'checking' | 'online' | 'offline', url: strin
   syncStudioUrlInputs(url)
 }
 
-// Chunked Media Loader via Worker IPC
-async function loadMediaBlobUrl(
+// Chunked Media Loader via Worker IPC (4-way parallel for active loads, 1-way for background prefetch)
+async function loadMediaBlobEntry(
   item: ReviewItem,
-  onProgress?: (loaded: number, total: number) => void
-): Promise<string> {
-  const cached = blobUrlCache.get(item.absPath)
-  if (cached) return cached
-
-  const existingPromise = inflightMedia.get(item.absPath)
-  if (existingPromise) return existingPromise
+  options: {
+    quality?: MediaQuality
+    concurrency?: number
+    background?: boolean
+    abortSignal?: AbortSignal
+    shouldAbort?: () => boolean
+    onProgress?: (loaded: number, total: number, previewActive: boolean) => void
+  } = {}
+): Promise<LeasedMediaEntry> {
+  const quality = options.quality ?? getEffectiveMediaQuality(item)
+  const cacheKey = mediaCacheKey(item.absPath, quality)
+  const cached = mediaLruCache.get(cacheKey)
+  if (cached) {
+    return {
+      entry: cached,
+      releaseLease: blobSlotTracker.createLease(cached.value)
+    }
+  }
 
   const epoch = state.loadEpoch
   const imgMode = isImageMedia(item)
+  const concurrency = options.concurrency ?? (options.background ? 1 : ACTIVE_CHUNK_CONCURRENCY)
 
-  const job = (async () => {
-    const parts: BlobPart[] = []
-    let offset = 0
-    let totalSize = 0
-    let contentType = imgMode ? 'image/png' : 'video/mp4'
-
-    while (true) {
-      if (epoch !== state.loadEpoch) {
-        throw new Error('已取消过期加载')
+  const buildLoaderPromise = (
+    requestId: string,
+    jobController: AbortController,
+    onEntryReady?: (entry: MediaCacheEntry<string>) => void
+  ): Promise<MediaCacheEntry<string>> => {
+    const onExternalAbort = () => {
+      jobController.abort()
+      notifyWorkerAbort(requestId)
+    }
+    if (options.abortSignal) {
+      if (options.abortSignal.aborted) {
+        return Promise.reject(new MediaLoadAbortedError())
       }
-      const res = await orca.plugin.request(
-        'review.mediaChunk',
-        { absPath: item.absPath, offset, length: CHUNK_BYTES },
-        { timeoutMs: 30_000 }
-      )
-      if (!res.ok) {
-        throw new Error(res.error || `HTTP ${res.statusCode ?? 'error'}`)
-      }
-      if (res.contentType) contentType = res.contentType
-      if (typeof res.totalSize === 'number' && res.totalSize > 0) totalSize = res.totalSize
-      const b64 = res.base64 ?? ''
-      if (b64.length > 0) {
-        const bytes = decodeBase64ToBytes(b64)
-        parts.push(bytes as unknown as BlobPart)
-        offset += bytes.length
-      }
-      onProgress?.(offset, totalSize || offset)
-      if (res.done || !b64.length || (totalSize > 0 && offset >= totalSize)) {
-        break
-      }
+      options.abortSignal.addEventListener('abort', onExternalAbort, { once: true })
     }
 
-    if (epoch !== state.loadEpoch) {
-      throw new Error('已取消过期加载')
-    }
-    const blob = new Blob(parts, { type: contentType })
-    const blobUrl = URL.createObjectURL(blob)
-    blobUrlCache.set(item.absPath, blobUrl)
-    return blobUrl
-  })()
+    return (async (): Promise<MediaCacheEntry<string>> => {
+      try {
+        const result = await fetchMediaChunksParallel({
+          absPath: item.absPath,
+          quality,
+          chunkBytes: CHUNK_BYTES,
+          concurrency,
+          defaultContentType: imgMode ? 'image/png' : 'video/mp4',
+          requestId,
+          fetchChunk: (reqInput) =>
+            orca.plugin.request('review.mediaChunk', reqInput, { timeoutMs: 35_000 }),
+          decodeBase64: decodeBase64ToBytes,
+          abortSignal: jobController.signal,
+          shouldAbort: () => epoch !== state.loadEpoch || Boolean(options.shouldAbort?.()),
+          onAbortRequest: notifyWorkerAbort,
+          onProgress: options.onProgress
+        })
 
-  inflightMedia.set(item.absPath, job)
-  try {
-    return await job
-  } finally {
-    inflightMedia.delete(item.absPath)
+        const blob = new Blob(result.chunks as unknown as BlobPart[], { type: result.contentType })
+        const blobUrl = URL.createObjectURL(blob)
+        const byteSize = result.totalBytes || blob.size
+        mediaLruCache.set(
+          cacheKey,
+          blobUrl,
+          byteSize,
+          { previewActive: result.previewActive, contentType: result.contentType },
+          getProtectedCacheKeys()
+        )
+        const entry: MediaCacheEntry<string> = mediaLruCache.peek(cacheKey) ?? {
+          key: cacheKey,
+          value: blobUrl,
+          byteSize,
+          previewActive: result.previewActive,
+          contentType: result.contentType
+        }
+        onEntryReady?.(entry)
+        return entry
+      } finally {
+        if (options.background && activePrefetchRequestId === requestId) {
+          activePrefetchRequestId = ''
+        }
+        if (options.abortSignal) {
+          options.abortSignal.removeEventListener('abort', onExternalAbort)
+        }
+      }
+    })()
   }
+
+  if (!options.background) {
+    return await runSharedLeasedBlobLoad(
+      inflightActiveMedia,
+      blobSlotTracker,
+      cacheKey,
+      (onEntryReady) => {
+        const requestId = nextMediaRequestId('active')
+        const controller = new AbortController()
+        return {
+          promise: buildLoaderPromise(requestId, controller, onEntryReady),
+          controller,
+          requestId,
+          waiters: 1
+        }
+      }
+    )
+  }
+
+  const requestId = nextMediaRequestId('prefetch')
+  activePrefetchRequestId = requestId
+  const jobController = new AbortController()
+  const entry = await buildLoaderPromise(requestId, jobController, (ready) => {
+    blobSlotTracker.retain(ready.value, 1)
+  })
+  return {
+    entry,
+    releaseLease: blobSlotTracker.makeOneShotRelease(entry.value)
+  }
+}
+
+// Gentle background prefetch for the next 3 videos in the current filtered list (concurrency 1)
+function scheduleNextVideosPrefetch(): void {
+  cancelBackgroundPrefetch()
+  const gen = prefetchGeneration
+  const epoch = state.loadEpoch
+  if (!state.online || activeMediaLoadCount > 0) return
+
+  const targets = pickNextPrefetchVideos(
+    getFilteredItemsFlat(),
+    state.selectedRelPath,
+    PREFETCH_NEXT_COUNT
+  )
+  if (targets.length === 0) return
+  const quality = state.mediaQuality
+  const controller = new AbortController()
+  prefetchAbortController = controller
+
+  void (async () => {
+    for (const target of targets) {
+      if (
+        controller.signal.aborted ||
+        gen !== prefetchGeneration ||
+        epoch !== state.loadEpoch ||
+        !state.online ||
+        activeMediaLoadCount > 0
+      ) {
+        return
+      }
+      const cacheKey = mediaCacheKey(target.absPath, quality)
+      if (mediaLruCache.has(cacheKey) || inflightActiveMedia.has(cacheKey)) {
+        continue
+      }
+      try {
+        const { releaseLease } = await loadMediaBlobEntry(target, {
+          quality,
+          concurrency: 1,
+          background: true,
+          abortSignal: controller.signal,
+          shouldAbort: () =>
+            controller.signal.aborted ||
+            gen !== prefetchGeneration ||
+            epoch !== state.loadEpoch ||
+            activeMediaLoadCount > 0
+        })
+        releaseLease()
+      } catch {
+        // Ignore aborts or transient errors in background prefetch
+        if (
+          controller.signal.aborted ||
+          gen !== prefetchGeneration ||
+          epoch !== state.loadEpoch ||
+          activeMediaLoadCount > 0
+        ) {
+          return
+        }
+      }
+    }
+  })()
 }
 
 // Left Rail: Render Asset Tree & Batch Progress
@@ -868,7 +1130,12 @@ function updateStageInfoBar(item: ReviewItem | null): void {
   const parts: string[] = []
   if (w && h) parts.push(`${w}×${h}`)
   if (dur && !isImageMedia(item)) parts.push(`${dur.toFixed(1)}s`)
-  parts.push(`${item.sizeMB} MB`)
+  const cachedEntry = mediaLruCache.peek(mediaCacheKey(item.absPath, getEffectiveMediaQuality(item)))
+  if (cachedEntry?.previewActive && !isImageMedia(item)) {
+    parts.push(`${formatMB(cachedEntry.byteSize)} MB 极速预览`)
+  } else {
+    parts.push(`${item.sizeMB} MB`)
+  }
   stageSpecs.textContent = parts.join(' · ')
 }
 
@@ -1114,34 +1381,65 @@ function toggleHookLoop(): void {
 // Single Stage Loading
 async function loadSingleStageMedia(item: ReviewItem): Promise<void> {
   const token = ++activeMediaLoadToken
+  cancelBackgroundPrefetch()
   const img = isImageMedia(item)
+  const quality = getEffectiveMediaQuality(item)
+  const cacheKey = mediaCacheKey(item.absPath, quality)
+  desiredActiveCacheKeys.single = cacheKey
+  abortUndesiredInflightActive()
+  const alreadyCached = mediaLruCache.peek(cacheKey)
 
   mainVideo.pause()
-  mainVideo.hidden = true
-  mainImage.hidden = true
-  singleSafeZone.hidden = true
-  singleLoading.hidden = false
-  singleLoadTrack.hidden = false
-  singleLoadFill.style.width = '5%'
-  btnSingleRetry.hidden = true
-  singleLoadingText.textContent = `正在加载${img ? '静图' : '视频'}：${item.name}`
+  if (!alreadyCached) {
+    mainVideo.hidden = true
+    mainImage.hidden = true
+    singleSafeZone.hidden = true
+    singleLoading.hidden = false
+    singleLoadTrack.hidden = false
+    singleLoadFill.style.width = '5%'
+    btnSingleRetry.hidden = true
+    singleLoadingText.textContent =
+      !img && quality === 'preview'
+        ? `正在极速加载预览：${item.name}`
+        : `正在加载${img ? '静图' : '视频'}：${item.name}`
+  }
 
+  activeMediaLoadCount += 1
   try {
-    const blobUrl = await loadMediaBlobUrl(item, (loaded, total) => {
-      if (token !== activeMediaLoadToken) return
-      const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50
-      singleLoadFill.style.width = `${pct}%`
-      singleLoadingText.textContent =
-        total > 0
-          ? `缓冲${img ? '静图' : '视频'} ${pct}% (${formatMB(loaded)} / ${formatMB(total)} MB)`
-          : `缓冲中 ${formatMB(loaded)} MB…`
+    const { entry, releaseLease } = await loadMediaBlobEntry(item, {
+      quality,
+      concurrency: ACTIVE_CHUNK_CONCURRENCY,
+      shouldAbort: () => !isCacheKeyStillDesired(cacheKey),
+      onProgress: (loaded, total, previewActive) => {
+        if (token !== activeMediaLoadToken) return
+        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50
+        singleLoadFill.style.width = `${pct}%`
+        if (previewActive && !img) {
+          singleLoadingText.textContent =
+            total > 0
+              ? `极速预览 ${pct}% (${formatMB(loaded)} / ${formatMB(total)} MB 极速预览)`
+              : `极速预览缓冲中 ${formatMB(loaded)} MB…`
+        } else {
+          singleLoadingText.textContent =
+            total > 0
+              ? `缓冲${img ? '静图' : '视频'} ${pct}% (${formatMB(loaded)} / ${formatMB(total)} MB)`
+              : `缓冲中 ${formatMB(loaded)} MB…`
+        }
+      }
     })
-    if (token !== activeMediaLoadToken) return
-
+    try {
+      if (token !== activeMediaLoadToken) {
+        return
+      }
+      blobSlotTracker.bindSlot('single', entry.key, entry.value)
+    } finally {
+      releaseLease()
+    }
     if (img) {
-      mainImage.src = blobUrl
+      mainImage.src = entry.value
       mainImage.alt = item.name
       mainImage.hidden = false
+      mainVideo.hidden = true
       mainVideo.removeAttribute('src')
       singleLoading.hidden = true
       mainImage.onload = () => {
@@ -1154,10 +1452,11 @@ async function loadSingleStageMedia(item: ReviewItem): Promise<void> {
         if (state.rightTab === 'qc') renderQcTab()
       }
     } else {
-      mainVideo.src = blobUrl
+      mainVideo.src = entry.value
       mainVideo.muted = state.muted
       mainVideo.playbackRate = SPEEDS[state.speedIdx]
       mainVideo.hidden = false
+      mainImage.hidden = true
       mainImage.removeAttribute('src')
       singleLoading.hidden = true
       mainVideo.onloadedmetadata = () => {
@@ -1173,14 +1472,21 @@ async function loadSingleStageMedia(item: ReviewItem): Promise<void> {
         if (state.rightTab === 'qc') renderQcTab()
       }
     }
+    updateStageInfoBar(item)
     updateTimelineUI()
     updatePlayPauseIcons()
   } catch (err) {
-    if (token !== activeMediaLoadToken) return
+    if (token !== activeMediaLoadToken || err instanceof MediaLoadAbortedError) return
     const msg = err instanceof Error ? err.message : String(err)
+    singleLoading.hidden = false
     singleLoadingText.textContent = `加载失败：${msg}`
     singleLoadTrack.hidden = true
     btnSingleRetry.hidden = false
+  } finally {
+    activeMediaLoadCount = Math.max(0, activeMediaLoadCount - 1)
+    if (token === activeMediaLoadToken && activeMediaLoadCount === 0) {
+      scheduleNextVideosPrefetch()
+    }
   }
 }
 
@@ -1407,10 +1713,19 @@ async function loadCompareDeck(deck: 'A' | 'B', relPath: string | null): Promise
   const textEl = deck === 'A' ? compareLoadTextA : compareLoadTextB
   const fillEl = deck === 'A' ? compareLoadFillA : compareLoadFillB
   const token = deck === 'A' ? ++compareLoadTokenA : ++compareLoadTokenB
+  cancelBackgroundPrefetch()
 
   const item = relPath ? state.items.find((x) => x.relPath === relPath) : null
   videoEl.pause()
   if (!item) {
+    if (deck === 'A') {
+      desiredActiveCacheKeys.compareA = ''
+      blobSlotTracker.unbindSlot('compareA')
+    } else {
+      desiredActiveCacheKeys.compareB = ''
+      blobSlotTracker.unbindSlot('compareB')
+    }
+    abortUndesiredInflightActive()
     videoEl.removeAttribute('src')
     videoEl.load()
     loadEl.hidden = false
@@ -1418,20 +1733,43 @@ async function loadCompareDeck(deck: 'A' | 'B', relPath: string | null): Promise
     return
   }
 
-  loadEl.hidden = false
-  fillEl.style.width = '6%'
-  textEl.textContent = `加载 ${item.name}…`
+  const quality = getEffectiveMediaQuality(item)
+  const cacheKey = mediaCacheKey(item.absPath, quality)
+  if (deck === 'A') desiredActiveCacheKeys.compareA = cacheKey
+  else desiredActiveCacheKeys.compareB = cacheKey
+  abortUndesiredInflightActive()
+  const alreadyCached = mediaLruCache.peek(cacheKey)
+  if (!alreadyCached) {
+    loadEl.hidden = false
+    fillEl.style.width = '6%'
+    textEl.textContent = `加载 ${item.name}…`
+  }
 
+  activeMediaLoadCount += 1
   try {
-    const blobUrl = await loadMediaBlobUrl(item, (loaded, total) => {
-      if ((deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token) return
-      const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50
-      fillEl.style.width = `${pct}%`
-      textEl.textContent = `${item.name} · ${pct}%`
+    const { entry, releaseLease } = await loadMediaBlobEntry(item, {
+      quality,
+      concurrency: ACTIVE_CHUNK_CONCURRENCY,
+      shouldAbort: () => !isCacheKeyStillDesired(cacheKey),
+      onProgress: (loaded, total, previewActive) => {
+        if ((deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token) return
+        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 50
+        fillEl.style.width = `${pct}%`
+        textEl.textContent =
+          previewActive && total > 0
+            ? `${item.name} · ${pct}% (${formatMB(total)} MB 极速预览)`
+            : `${item.name} · ${pct}%`
+      }
     })
-    if ((deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token) return
-
-    videoEl.src = blobUrl
+    try {
+      if ((deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token) {
+        return
+      }
+      blobSlotTracker.bindSlot(deck === 'A' ? 'compareA' : 'compareB', entry.key, entry.value)
+    } finally {
+      releaseLease()
+    }
+    videoEl.src = entry.value
     videoEl.muted = deck === 'A' ? state.compareMutedA : state.compareMutedB
     videoEl.playbackRate = SPEEDS[state.speedIdx]
     loadEl.hidden = true
@@ -1439,9 +1777,21 @@ async function loadCompareDeck(deck: 'A' | 'B', relPath: string | null): Promise
       layoutAllSafeZones()
       updateTimelineUI()
     }
+    if (deck === 'B') updateStageInfoBar(item)
   } catch (err) {
-    if ((deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token) return
+    if (
+      (deck === 'A' ? compareLoadTokenA : compareLoadTokenB) !== token ||
+      err instanceof MediaLoadAbortedError
+    ) {
+      return
+    }
+    loadEl.hidden = false
     textEl.textContent = `加载失败：${err instanceof Error ? err.message : String(err)}`
+  } finally {
+    activeMediaLoadCount = Math.max(0, activeMediaLoadCount - 1)
+    if (activeMediaLoadCount === 0) {
+      scheduleNextVideosPrefetch()
+    }
   }
 }
 
@@ -2175,6 +2525,10 @@ async function loadStudio(forceClearCache = false): Promise<void> {
   state.loadEpoch += 1
   if (forceClearCache) {
     clearMediaCache()
+  } else {
+    // Even on non-clearing reloads, immediately abort any superseded in-flight chunk loads & prefetches
+    cancelBackgroundPrefetch()
+    abortAllInflightActive()
   }
 
   btnRefresh.disabled = true
@@ -2215,6 +2569,7 @@ async function loadStudio(forceClearCache = false): Promise<void> {
     state.batchIntel = res.batchIntel || {}
 
     setConnectionStatus('online', state.url)
+    syncDefaultQualityForUrl(state.url)
     viewLoading.hidden = true
     viewOffline.hidden = true
     viewStudio.hidden = false
@@ -2391,12 +2746,14 @@ function bindEvents(): void {
     state.searchQuery = searchInput.value
     btnClearSearch.hidden = !state.searchQuery
     renderAssetTree()
+    scheduleNextVideosPrefetch()
   }
   btnClearSearch.onclick = () => {
     state.searchQuery = ''
     searchInput.value = ''
     btnClearSearch.hidden = true
     renderAssetTree()
+    scheduleNextVideosPrefetch()
   }
   filterPills.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
     btn.onclick = () => {
@@ -2404,10 +2761,12 @@ function bindEvents(): void {
       filterPills.querySelectorAll('.filter-pill').forEach((p) => p.classList.remove('active'))
       btn.classList.add('active')
       renderAssetTree()
+      scheduleNextVideosPrefetch()
     }
   })
 
-  // Mode Toggle
+  // Quality & Mode Toggles
+  btnQualityToggle.onclick = toggleMediaQuality
   btnModeSingle.onclick = () => setMode('single')
   btnModeCompare.onclick = () => setMode('compare')
 
@@ -2515,7 +2874,7 @@ function bindEvents(): void {
   btnSingleRetry.onclick = () => {
     const item = getActiveItem()
     if (!item) return
-    blobUrlCache.delete(item.absPath)
+    mediaLruCache.delete(mediaCacheKey(item.absPath, getEffectiveMediaQuality(item)))
     void loadSingleStageMedia(item)
   }
 

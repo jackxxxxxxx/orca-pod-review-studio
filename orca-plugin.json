@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "pod-review-studio",
   "name": "POD 审片台",
-  "version": "0.3.2",
-  "description": "V3 专业三栏审片工作台（对标 Frame.io / Kitsu / Linear）：支持本机与 Tailscale 远程全 HTTP 审片、面板内一键切换与测速 Studio URL、分组素材导航树、按产品树状分层竞品选择器与内容级排重、TikTok/Meta 安全区透明蒙版、1×/2×/4× 画布平移缩放、0–3s Hook A/B 循环、时间轴打点评论轨、双片同步对比、QC 体检面板与避坑记忆闭环。",
+  "version": "0.4.0",
+  "description": "V3 专业三栏审片工作台（对标 Frame.io / Kitsu / Linear）：支持本机与 Tailscale 远程全 HTTP 审片、服务端 540p 极速预览代理与后台预热、4 路并发分片 + 下 3 条自动预加载、一键切换极速预览/原片画质、分组素材导航树、按产品树状分层竞品选择器与内容级排重、TikTok/Meta 安全区透明蒙版、1×/2×/4× 画布平移缩放、0–3s Hook A/B 循环、时间轴打点评论轨、双片同步对比、QC 体检面板与避坑记忆闭环。",
   "engines": {
     "orca": ">=1.4.290"
   },

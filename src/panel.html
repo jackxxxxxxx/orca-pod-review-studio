@@ -890,6 +890,34 @@
         gap: 6px;
         flex: 0 0 auto;
       }
+      .quality-toggle-btn {
+        height: 26px;
+        padding: 0 9px;
+        font-size: 11.5px;
+        font-weight: 600;
+        border-radius: 7px;
+        letter-spacing: 0.01em;
+      }
+      .quality-toggle-btn.quality-preview {
+        background: rgba(56, 189, 248, 0.14);
+        border-color: rgba(56, 189, 248, 0.42);
+        color: #7dd3fc;
+      }
+      .quality-toggle-btn.quality-preview:hover {
+        background: rgba(56, 189, 248, 0.22);
+        border-color: rgba(56, 189, 248, 0.65);
+        color: #bae6fd;
+      }
+      .quality-toggle-btn.quality-original {
+        background: rgba(245, 158, 11, 0.14);
+        border-color: rgba(245, 158, 11, 0.42);
+        color: #fcd34d;
+      }
+      .quality-toggle-btn.quality-original:hover {
+        background: rgba(245, 158, 11, 0.22);
+        border-color: rgba(245, 158, 11, 0.65);
+        color: #fde68a;
+      }
 
       /* Screening viewport */
       .stage-viewport {
@@ -2342,6 +2370,13 @@
               <span class="stage-spec-line tnum" id="stageSpecs"></span>
             </div>
             <div class="stage-info-right">
+              <button
+                type="button"
+                class="ui-btn quality-toggle-btn quality-original"
+                id="btnQualityToggle"
+                aria-pressed="false"
+                title="切换视频加载画质：极速预览（540p 轻量代理，远程秒开） / 原片画质（1080p 原始母带）"
+              >🎬 原片画质</button>
               <div class="seg-control" role="tablist" aria-label="播放模式">
                 <button type="button" class="seg-btn active" id="btnModeSingle" role="tab" aria-selected="true"></button>
                 <button type="button" class="seg-btn" id="btnModeCompare" role="tab" aria-selected="false"></button>

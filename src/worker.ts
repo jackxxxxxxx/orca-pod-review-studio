@@ -10,6 +10,7 @@ import type {
   DecisionRecord,
   DedupStats,
   DefectCatalogItem,
+  MediaQuality,
   MemoryAnalysis,
   ReviewBatchIntelInput,
   ReviewBatchIntelResponse,
@@ -19,6 +20,8 @@ import type {
   ReviewHealthResponse,
   ReviewItem,
   ReviewLoadAllResponse,
+  ReviewMediaAbortInput,
+  ReviewMediaAbortResponse,
   ReviewMediaChunkInput,
   ReviewMediaChunkResponse,
   ReviewProposalStatusInput,
@@ -55,12 +58,85 @@ const ALLOWED_MEDIA_MIME: Record<string, string> = {
   '.gif': 'image/gif'
 }
 
+const VIDEO_MEDIA_EXTS = new Set(['.mp4', '.mov', '.webm'])
+
+function isVideoPath(filePath: string): boolean {
+  return VIDEO_MEDIA_EXTS.has(path.extname(filePath).toLowerCase())
+}
+
+interface KeepAliveAgentLike {
+  keepAlive?: boolean
+  maxSockets?: number
+  destroy?: () => void
+}
+
+interface HttpModuleWithAgent {
+  Agent?: new (opts: { keepAlive: boolean; maxSockets: number }) => KeepAliveAgentLike
+}
+
+let sharedHttpAgent: KeepAliveAgentLike | null = null
+let sharedHttpsAgent: KeepAliveAgentLike | null = null
+
+function getAgentForProtocol(protocol: string): KeepAliveAgentLike | undefined {
+  if (protocol === 'https:') {
+    if (!sharedHttpsAgent) {
+      const AgentCtor = (https as unknown as HttpModuleWithAgent).Agent
+      if (AgentCtor) {
+        sharedHttpsAgent = new AgentCtor({ keepAlive: true, maxSockets: 8 })
+      }
+    }
+    return sharedHttpsAgent ?? undefined
+  }
+  if (!sharedHttpAgent) {
+    const AgentCtor = (http as unknown as HttpModuleWithAgent).Agent
+    if (AgentCtor) {
+      sharedHttpAgent = new AgentCtor({ keepAlive: true, maxSockets: 8 })
+    }
+  }
+  return sharedHttpAgent ?? undefined
+}
+
+export function getKeepAliveAgents(): {
+  httpAgent: KeepAliveAgentLike | null
+  httpsAgent: KeepAliveAgentLike | null
+} {
+  return {
+    httpAgent: getAgentForProtocol('http:') ?? null,
+    httpsAgent: getAgentForProtocol('https:') ?? null
+  }
+}
+
+function destroyKeepAliveAgents(): void {
+  try {
+    sharedHttpAgent?.destroy?.()
+  } catch {
+    // ignore
+  }
+  try {
+    sharedHttpsAgent?.destroy?.()
+  } catch {
+    // ignore
+  }
+  sharedHttpAgent = null
+  sharedHttpsAgent = null
+}
+
 const disposables: Disposable[] = []
 // Read-only allowlists populated strictly from items discovered via 8765 + sibling workspace dirs
 const localMediaAllowlist = new Map<string, { realPath: string; contentType: string; rootDir: string }>()
 const allowedIntelDirs = new Set<string>()
 const allowedWorkspaceRoots = new Set<string>()
 const knownRemoteItemPaths = new Map<string, string>()
+const activeMediaRequests = new Map<string, Set<AbortController>>()
+
+function abortAllActiveMediaRequests(): void {
+  for (const controllers of activeMediaRequests.values()) {
+    for (const ac of controllers) {
+      ac.abort()
+    }
+  }
+  activeMediaRequests.clear()
+}
 
 function isPathInsideDir(targetRealPath: string, rootRealDir: string): boolean {
   const rel = path.relative(rootRealDir, targetRealPath)
@@ -132,7 +208,7 @@ interface HttpResult {
   body: Buffer
 }
 
-function httpRequest(
+export function httpRequest(
   targetUrl: string,
   options: {
     method?: 'GET' | 'POST'
@@ -144,6 +220,11 @@ function httpRequest(
   } = {}
 ): Promise<HttpResult> {
   return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('Request aborted'))
+      return
+    }
+
     const parsed = new URL(targetUrl)
     const mod = parsed.protocol === 'https:' ? https : http
     const method = options.method ?? 'GET'
@@ -151,7 +232,6 @@ function httpRequest(
     const maxBytes = options.maxBytes ?? MAX_JSON_BYTES
     const headers: Record<string, string | number> = {
       Accept: '*/*',
-      Connection: 'close',
       ...(options.headers ?? {})
     }
     let payload: Buffer | undefined
@@ -161,6 +241,7 @@ function httpRequest(
     }
 
     let settled = false
+    let onAbort: (() => void) | undefined
     const finish = (err: Error | null, result?: HttpResult) => {
       if (settled) return
       settled = true
@@ -171,13 +252,15 @@ function httpRequest(
       else if (result) resolve(result)
     }
 
+    const reqOptions: http.RequestOptions & { agent?: KeepAliveAgentLike } = {
+      method,
+      headers,
+      timeout: timeoutMs,
+      agent: getAgentForProtocol(parsed.protocol)
+    }
     const req = mod.request(
       parsed,
-      {
-        method,
-        headers,
-        timeout: timeoutMs
-      },
+      reqOptions,
       (res) => {
         const chunks: Uint8Array[] = []
         let total = 0
@@ -202,7 +285,16 @@ function httpRequest(
       }
     )
 
-    const onAbort = () => {
+    // Attach error & timeout listeners BEFORE any path that may call req.destroy()
+    req.on('error', (err) => {
+      finish(err)
+    })
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`))
+      finish(new Error(`连接超时 (${timeoutMs}ms)`))
+    })
+
+    onAbort = () => {
       req.destroy(new Error('Request aborted'))
       finish(new Error('Request aborted'))
     }
@@ -213,14 +305,6 @@ function httpRequest(
       }
       options.signal.addEventListener('abort', onAbort, { once: true })
     }
-
-    req.on('timeout', () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`))
-      finish(new Error(`连接超时 (${timeoutMs}ms)`))
-    })
-    req.on('error', (err) => {
-      finish(err)
-    })
 
     if (payload) {
       req.write(payload)
@@ -752,25 +836,37 @@ async function readLocalMediaChunk(
         totalSize,
         contentType: entry.contentType,
         done: true,
-        statusCode: offset >= totalSize && totalSize > 0 ? 416 : 200
+        statusCode: offset >= totalSize && totalSize > 0 ? 416 : 200,
+        previewActive: false
       }
     }
 
     const toRead = Math.min(chunkLen, totalSize - offset)
     const buf = Buffer.alloc(toRead)
-    const { bytesRead } = await fh.read(buf, 0, toRead, offset)
-    const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead)
-    const done = offset + bytesRead >= totalSize
+    let totalRead = 0
+    while (totalRead < toRead) {
+      const { bytesRead } = await fh.read(buf, totalRead, toRead - totalRead, offset + totalRead)
+      if (bytesRead <= 0) {
+        return {
+          ok: false,
+          statusCode: 502,
+          error: `本地媒体读取不完整（short read）：预期 ${toRead} 字节，实际 ${totalRead} 字节`
+        }
+      }
+      totalRead += bytesRead
+    }
+    const done = offset + totalRead >= totalSize
     return {
       ok: true,
-      base64: slice.toString('base64'),
+      base64: buf.toString('base64'),
       start: offset,
-      end: offset + Math.max(0, bytesRead - 1),
-      bytesRead,
+      end: offset + Math.max(0, totalRead - 1),
+      bytesRead: totalRead,
       totalSize,
       contentType: entry.contentType,
       done,
-      statusCode: 206
+      statusCode: 206,
+      previewActive: false
     }
   } finally {
     await fh.close()
@@ -946,6 +1042,25 @@ export default function activate(orca: OrcaWorkerApi): void {
         )
 
         const localMode = isLocalStudioUrl(url)
+        if (localMode) {
+          for (const item of studioItems) {
+            if (!item.absPath) continue
+            const ext = path.extname(item.absPath).toLowerCase()
+            const contentType = ALLOWED_MEDIA_MIME[ext]
+            if (!contentType) continue
+            const realPath = resolveRealSafe(item.absPath)
+            if (!realPath) continue
+            try {
+              const st = fs.statSync(realPath)
+              if (!st.isFile()) continue
+              const rootDir = path.dirname(realPath)
+              localMediaAllowlist.set(item.absPath, { realPath, contentType, rootDir })
+              localMediaAllowlist.set(realPath, { realPath, contentType, rootDir })
+            } catch {
+              // Skip unreadable paths
+            }
+          }
+        }
         const localSiblingItems = localMode ? discoverSiblingMedia(studioItems) : []
         const hasMissingLocalStudioFiles = localMode
           ? studioItems.some((it) => Boolean(it.absPath) && !fs.existsSync(it.absPath))
@@ -1358,9 +1473,33 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle(
+      'review.mediaAbort',
+      async (input: ReviewMediaAbortInput): Promise<ReviewMediaAbortResponse> => {
+        const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : ''
+        if (!requestId) {
+          return { ok: true, aborted: 0 }
+        }
+        const controllers = activeMediaRequests.get(requestId)
+        if (!controllers || controllers.size === 0) {
+          return { ok: true, aborted: 0 }
+        }
+        activeMediaRequests.delete(requestId)
+        let aborted = 0
+        for (const ac of controllers) {
+          if (!ac.signal.aborted) {
+            ac.abort()
+            aborted += 1
+          }
+        }
+        return { ok: true, aborted }
+      }
+    )
+  )
+
+  disposables.push(
+    orca.panels.handle(
       'review.mediaChunk',
       async (input: ReviewMediaChunkInput, { signal }): Promise<ReviewMediaChunkResponse> => {
-        const url = await getStudioUrl(orca)
         const absPath = typeof input?.absPath === 'string' ? input.absPath : ''
         if (!absPath) {
           return { ok: false, statusCode: 400, error: 'Missing absPath' }
@@ -1369,24 +1508,88 @@ export default function activate(orca: OrcaWorkerApi): void {
         const requestedLen = Math.floor(Number(input.length) || MAX_CHUNK_BYTES)
         const chunkLen = Math.min(MAX_CHUNK_BYTES, Math.max(1024, requestedLen))
         const endReq = offset + chunkLen - 1
+        const quality: MediaQuality = input.quality === 'preview' ? 'preview' : 'original'
+        const requestId = typeof input?.requestId === 'string' ? input.requestId.trim() : ''
 
-        // Sibling media discovered outside serve_review.py's MP4-only/non-symlink filter:
-        // read directly from strictly allowlisted realPath ONLY in local loopback mode.
-        const localEntry = isLocalStudioUrl(url) ? localMediaAllowlist.get(absPath) : undefined
+        // Register requestId -> AbortController SYNCHRONOUSLY before awaiting settings so a
+        // review.mediaAbort arriving during settings resolution cancels cleanly before any I/O.
+        const chunkAbort = new AbortController()
+        const onHostAbort = () => chunkAbort.abort()
+        if (signal) {
+          if (signal.aborted) {
+            return { ok: false, statusCode: 499, error: 'Request aborted' }
+          }
+          signal.addEventListener('abort', onHostAbort, { once: true })
+        }
+        let reqSet: Set<AbortController> | undefined
+        if (requestId) {
+          reqSet = activeMediaRequests.get(requestId)
+          if (!reqSet) {
+            reqSet = new Set<AbortController>()
+            activeMediaRequests.set(requestId, reqSet)
+          }
+          reqSet.add(chunkAbort)
+        }
 
+        let localEntry: { realPath: string; contentType: string; rootDir: string } | undefined
         try {
-          const mediaUrl = `${url}/media?p=${encodeURIComponent(absPath)}`
-          const res = await httpRequest(mediaUrl, {
-            method: 'GET',
-            headers: { Range: `bytes=${offset}-${endReq}` },
-            timeoutMs: 15_000,
-            maxBytes: MAX_CHUNK_BYTES + 128 * 1024,
-            signal
-          })
+          const url = await getStudioUrl(orca)
+          if (chunkAbort.signal.aborted) {
+            return { ok: false, statusCode: 499, error: 'Request aborted' }
+          }
+          const localMode = isLocalStudioUrl(url)
+
+          // In local loopback mode, read allowlisted disk files directly (instant, zero HTTP hops).
+          localEntry = localMode ? localMediaAllowlist.get(absPath) : undefined
+          if (localMode && localEntry) {
+            try {
+              return await readLocalMediaChunk(localEntry, offset, chunkLen)
+            } catch {
+              // Fall through to HTTP if local direct read unexpectedly fails
+            }
+          }
+
+          const encodedPath = encodeURIComponent(absPath)
+          const candidateUrls: string[] =
+            !localMode && quality === 'preview' && isVideoPath(absPath)
+              ? [
+                  `${url}/api/preview?path=${encodedPath}`,
+                  `${url}/api/media?path=${encodedPath}`,
+                  `${url}/media?p=${encodedPath}`
+                ]
+              : [
+                  `${url}/api/media?path=${encodedPath}`,
+                  `${url}/media?p=${encodedPath}`
+                ]
+
+          let res: HttpResult | null = null
+          for (let i = 0; i < candidateUrls.length; i += 1) {
+            if (chunkAbort.signal.aborted) {
+              return { ok: false, statusCode: 499, error: 'Request aborted' }
+            }
+            const targetUrl = candidateUrls[i]
+            const isPreviewEndpoint = targetUrl.includes('/api/preview?')
+            res = await httpRequest(targetUrl, {
+              method: 'GET',
+              headers: { Range: `bytes=${offset}-${endReq}` },
+              timeoutMs: isPreviewEndpoint ? 30_000 : 15_000,
+              maxBytes: MAX_CHUNK_BYTES + 128 * 1024,
+              signal: chunkAbort.signal
+            })
+            if (res.statusCode !== 404 || i === candidateUrls.length - 1) {
+              break
+            }
+          }
+
+          if (!res) {
+            return { ok: false, statusCode: 500, error: '媒体请求未返回响应' }
+          }
 
           if (res.statusCode === 404 && localEntry) {
             return await readLocalMediaChunk(localEntry, offset, chunkLen)
           }
+
+          const previewActive = headerString(res.headers, 'x-review-preview').trim() === '1'
 
           if (res.statusCode === 416) {
             return {
@@ -1398,7 +1601,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               totalSize: offset,
               contentType: 'application/octet-stream',
               done: true,
-              statusCode: 416
+              statusCode: 416,
+              previewActive
             }
           }
 
@@ -1417,13 +1621,48 @@ export default function activate(orca: OrcaWorkerApi): void {
           let bodySlice = res.body
 
           const contentRange = headerString(res.headers, 'content-range')
-          const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange.trim())
-          if (res.statusCode === 206 && rangeMatch) {
+          const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(contentRange.trim())
+          if (res.statusCode === 206) {
+            if (!rangeMatch) {
+              return {
+                ok: false,
+                statusCode: 502,
+                error: `HTTP 206 缺少有效的有限 Content-Range 响应头 (${contentRange || 'empty'})`
+              }
+            }
             start = Number(rangeMatch[1])
             end = Number(rangeMatch[2])
-            totalSize = rangeMatch[3] === '*' ? end + 1 : Number(rangeMatch[3])
+            totalSize = Number(rangeMatch[3])
+            const expectedSliceEnd = Math.min(endReq, totalSize - 1)
+            const expectedSliceLen =
+              expectedSliceEnd >= offset ? expectedSliceEnd - offset + 1 : -1
+            const declaredSpan = end >= start ? end - start + 1 : -1
+            if (
+              !Number.isSafeInteger(totalSize) ||
+              totalSize <= 0 ||
+              start !== offset ||
+              end < start ||
+              end >= totalSize ||
+              declaredSpan !== expectedSliceLen ||
+              bodySlice.length > chunkLen ||
+              bodySlice.length !== expectedSliceLen
+            ) {
+              return {
+                ok: false,
+                statusCode: 502,
+                error: `媒体分片范围或长度不匹配：requested=${offset}-${endReq}, Content-Range=${contentRange}, body=${bodySlice.length}, expected=${expectedSliceLen}`
+              }
+            }
           } else {
-            const cl = Number(headerString(res.headers, 'content-length'))
+            const rawCl = headerString(res.headers, 'content-length').trim()
+            const cl = rawCl ? Number(rawCl) : NaN
+            if (rawCl && (!Number.isFinite(cl) || cl < 0 || res.body.length !== cl)) {
+              return {
+                ok: false,
+                statusCode: 502,
+                error: `媒体响应长度不匹配：预期 ${rawCl} 字节，实际 ${res.body.length} 字节`
+              }
+            }
             totalSize = Number.isFinite(cl) && cl > 0 ? cl : res.body.length
             if (offset > 0 && offset < res.body.length) {
               bodySlice = res.body.subarray(offset, Math.min(res.body.length, offset + chunkLen))
@@ -1445,9 +1684,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             totalSize,
             contentType,
             done,
-            statusCode: res.statusCode
+            statusCode: res.statusCode,
+            previewActive
           }
         } catch (err) {
+          if (chunkAbort.signal.aborted) {
+            return { ok: false, statusCode: 499, error: 'Request aborted' }
+          }
           if (localEntry) {
             try {
               return await readLocalMediaChunk(localEntry, offset, chunkLen)
@@ -1456,6 +1699,16 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
           }
           return { ok: false, error: formatError(err) }
+        } finally {
+          if (signal) {
+            signal.removeEventListener('abort', onHostAbort)
+          }
+          if (reqSet) {
+            reqSet.delete(chunkAbort)
+            if (reqSet.size === 0 && activeMediaRequests.get(requestId) === reqSet) {
+              activeMediaRequests.delete(requestId)
+            }
+          }
         }
       }
     )
@@ -1463,10 +1716,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): void {
+  abortAllActiveMediaRequests()
   localMediaAllowlist.clear()
   allowedIntelDirs.clear()
   allowedWorkspaceRoots.clear()
   knownRemoteItemPaths.clear()
+  destroyKeepAliveAgents()
   while (disposables.length > 0) {
     disposables.pop()?.dispose()
   }

@@ -31,7 +31,22 @@ import {
   resolveQuickPreset,
   upsertMarkerInNote
 } from './studio-logic'
-import type { DedupStats, DefectCatalogItem, ReviewItem } from './protocol'
+import {
+  BlobUrlSlotTracker,
+  MediaLoadAbortedError,
+  MediaLruCache,
+  fetchMediaChunksParallel,
+  mediaCacheKey,
+  pickNextPrefetchVideos,
+  runSharedLeasedBlobLoad,
+  type DedupStats,
+  type DefectCatalogItem,
+  type MediaCacheEntry,
+  type ReviewItem,
+  type ReviewMediaChunkInput,
+  type ReviewMediaChunkResponse,
+  type SharedInflightRecord
+} from './protocol'
 import * as workerModule from './worker'
 
 let server: http.Server | undefined
@@ -2396,4 +2411,1186 @@ test('R1 P2-4: legacy storage studioUrlOverride auto-migrates into settings:own 
   assert.equal(saved.persistedIn, 'storage')
   assert.equal(hostFallback.data().storage.studioUrlOverride, studio.url)
   await workerFallback.deactivate()
+})
+
+test('Item 375: remote quality routing (preview vs original vs image), previewActive flag, local direct disk read, and 404/403 behavior', async () => {
+  const ifaces = os.networkInterfaces()
+  const candidates: string[] = []
+  for (const entries of Object.values(ifaces)) {
+    for (const entry of entries || []) {
+      if (!entry.internal && (entry.family === 'IPv4' || entry.family === 4)) {
+        candidates.push(entry.address)
+      }
+    }
+  }
+  let remoteBindIp = ''
+  for (const cand of candidates) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const probe = http.createServer((_req, res) => {
+        res.writeHead(200)
+        res.end('ok')
+      })
+      probe.on('error', () => resolve(false))
+      probe.listen(0, cand, () => {
+        const addr = probe.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        const req = http.request(`http://${cand}:${port}/`, { method: 'GET', timeout: 400 }, (res) => {
+          res.on('data', () => {})
+          res.on('end', () => probe.close(() => resolve((res.statusCode ?? 0) === 200)))
+        })
+        req.on('error', () => probe.close(() => resolve(false)))
+        req.on('timeout', () => {
+          req.destroy()
+          probe.close(() => resolve(false))
+        })
+        req.end()
+      })
+    })
+    if (ok) {
+      remoteBindIp = cand
+      break
+    }
+  }
+  assert.ok(remoteBindIp, 'Expected a reachable non-loopback IPv4 address')
+
+  const previewBytes = Buffer.from('LIGHTWEIGHT_540P_PREVIEW_STREAM', 'utf8')
+  const originalBytes = Buffer.from('FULL_1080P_ORIGINAL_MASTER_STREAM_BYTES', 'utf8')
+  const imageBytes = Buffer.from('ORIGINAL_PNG_IMAGE_BYTES', 'utf8')
+  const requestedRoutes: string[] = []
+
+  const remoteUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', `http://${remoteBindIp}`)
+      requestedRoutes.push(`${reqUrl.pathname}${reqUrl.search}`)
+
+      if (req.method === 'GET' && reqUrl.pathname === '/api/preview') {
+        const p = reqUrl.searchParams.get('path') || ''
+        if (p.includes('FORBIDDEN')) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Forbidden' }))
+          return
+        }
+        if (p.includes('FALLBACK_404')) {
+          res.writeHead(404)
+          res.end('Not found')
+          return
+        }
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': `bytes 0-${previewBytes.length - 1}/${previewBytes.length}`,
+          'Content-Length': previewBytes.length,
+          'X-Review-Preview': '1'
+        })
+        res.end(previewBytes)
+        return
+      }
+
+      if (req.method === 'GET' && reqUrl.pathname === '/api/media') {
+        const p = reqUrl.searchParams.get('path') || ''
+        const payload = p.endsWith('.png') ? imageBytes : originalBytes
+        const ct = p.endsWith('.png') ? 'image/png' : 'video/mp4'
+        res.writeHead(206, {
+          'Content-Type': ct,
+          'Content-Range': `bytes 0-${payload.length - 1}/${payload.length}`,
+          'Content-Length': payload.length,
+          'X-Review-Preview': '0'
+        })
+        res.end(payload)
+        return
+      }
+
+      res.writeHead(404)
+      res.end('Not found')
+    })
+    server.listen(0, remoteBindIp, () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://${remoteBindIp}:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: remoteUrl }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  // 1. Remote video with quality='preview' -> /api/preview?path=... & previewActive=true
+  const prevRes = await worker.request('review.mediaChunk', {
+    absPath: '/remote/outputs/KHR248-V1.mp4',
+    offset: 0,
+    length: 4096,
+    quality: 'preview'
+  })
+  assert.equal(prevRes.ok, true)
+  assert.equal(prevRes.previewActive, true)
+  assert.equal(Buffer.from(prevRes.base64 || '', 'base64').toString('utf8'), previewBytes.toString('utf8'))
+  assert.ok(requestedRoutes[0].startsWith('/api/preview?path='))
+
+  // 2. Remote video with quality='original' -> /api/media?path=... & previewActive=false
+  const origRes = await worker.request('review.mediaChunk', {
+    absPath: '/remote/outputs/KHR248-V1.mp4',
+    offset: 0,
+    length: 4096,
+    quality: 'original'
+  })
+  assert.equal(origRes.ok, true)
+  assert.equal(origRes.previewActive, false)
+  assert.equal(Buffer.from(origRes.base64 || '', 'base64').toString('utf8'), originalBytes.toString('utf8'))
+  assert.ok(requestedRoutes[1].startsWith('/api/media?path='))
+
+  // 3. Remote image even with quality='preview' -> /api/media?path=... (never /api/preview)
+  const imgRes = await worker.request('review.mediaChunk', {
+    absPath: '/remote/outputs/KHR248-IMG.png',
+    offset: 0,
+    length: 4096,
+    quality: 'preview'
+  })
+  assert.equal(imgRes.ok, true)
+  assert.equal(imgRes.previewActive, false)
+  assert.equal(imgRes.contentType, 'image/png')
+  assert.ok(requestedRoutes[2].startsWith('/api/media?path='))
+
+  // 4. Remote /api/preview 404 falls back cleanly to /api/media, while 403 surfaces immediately
+  const fbRes = await worker.request('review.mediaChunk', {
+    absPath: '/remote/outputs/FALLBACK_404.mp4',
+    offset: 0,
+    length: 4096,
+    quality: 'preview'
+  })
+  assert.equal(fbRes.ok, true)
+  assert.equal(fbRes.previewActive, false)
+  assert.equal(Buffer.from(fbRes.base64 || '', 'base64').toString('utf8'), originalBytes.toString('utf8'))
+
+  const forbidRes = await worker.request('review.mediaChunk', {
+    absPath: '/remote/outputs/FORBIDDEN.mp4',
+    offset: 0,
+    length: 4096,
+    quality: 'preview'
+  })
+  assert.equal(forbidRes.ok, false)
+  assert.equal(forbidRes.statusCode, 403)
+
+  await worker.deactivate()
+  await new Promise<void>((resolve) => server!.close(() => resolve()))
+  server = undefined
+
+  // 5. Local mode reads real studio MP4 straight from disk without making HTTP media requests
+  const ws = makeTempDir('pod-375-local-disk-')
+  const localMp4 = path.join(ws, 'LOCAL_DIRECT.mp4')
+  const localDiskContent = Buffer.from('DIRECT_LOCAL_DISK_BYTES_INSTANT', 'utf8')
+  fs.writeFileSync(localMp4, localDiskContent)
+
+  let localHttpMediaCalls = 0
+  const localUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      if (reqUrl.pathname === '/api/items') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                name: 'LOCAL_DIRECT.mp4',
+                batch: 'phase3b_final',
+                relPath: 'phase3b_final/LOCAL_DIRECT.mp4',
+                absPath: localMp4,
+                sizeMB: 0.01
+              }
+            ],
+            decisions: {},
+            defectCatalog: [],
+            memory: null,
+            paths: {}
+          })
+        )
+        return
+      }
+      if (reqUrl.pathname === '/api/memory') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, analysis: null, negativeMemoryMd: '', skillProposalsMd: '', paths: {} }))
+        return
+      }
+      if (reqUrl.pathname === '/api/siblings') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, items: [] }))
+        return
+      }
+      if (reqUrl.pathname === '/api/media' || reqUrl.pathname === '/api/preview' || reqUrl.pathname === '/media') {
+        localHttpMediaCalls += 1
+        res.writeHead(500)
+        res.end('Should not be hit in local direct mode')
+        return
+      }
+      res.writeHead(404)
+      res.end('Not found')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const localHost = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: localUrl }
+  })
+  const localWorker = await mountWorker(workerModule, { host: localHost })
+  const localLoaded = await localWorker.request('review.loadAll')
+  assert.equal(localLoaded.online, true)
+  const localChunk = await localWorker.request('review.mediaChunk', {
+    absPath: localMp4,
+    offset: 0,
+    length: 4096,
+    quality: 'preview'
+  })
+  assert.equal(localChunk.ok, true)
+  assert.equal(localChunk.previewActive, false)
+  assert.equal(
+    Buffer.from(localChunk.base64 || '', 'base64').toString('utf8'),
+    localDiskContent.toString('utf8')
+  )
+  assert.equal(localHttpMediaCalls, 0)
+  await localWorker.deactivate()
+})
+
+test('Item 375: worker reuses persistent keep-alive HTTP/HTTPS agents (maxSockets=8) over single TCP socket', async () => {
+  const agentsA = workerModule.getKeepAliveAgents()
+  const agentsB = workerModule.getKeepAliveAgents()
+  assert.ok(agentsA.httpAgent)
+  assert.ok(agentsA.httpsAgent)
+  assert.equal(agentsA.httpAgent, agentsB.httpAgent)
+  assert.equal(agentsA.httpsAgent, agentsB.httpsAgent)
+  assert.equal(agentsA.httpAgent?.keepAlive, true)
+  assert.equal(agentsA.httpAgent?.maxSockets, 8)
+  assert.equal(agentsA.httpsAgent?.keepAlive, true)
+  assert.equal(agentsA.httpsAgent?.maxSockets, 8)
+
+  const payload = Buffer.alloc(6 * 1024)
+  for (let i = 0; i < payload.length; i += 1) payload[i] = 0x41
+  const observedSockets = new Set<unknown>()
+  const observedConnHeaders: string[] = []
+
+  const url = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const sock = (req as unknown as { socket?: unknown }).socket
+      if (sock) observedSockets.add(sock)
+      observedConnHeaders.push(String(req.headers.connection || ''))
+      const range = String(req.headers.range || '')
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)
+      const start = m ? Number(m[1]) : 0
+      const end = m ? Math.min(Number(m[2]), payload.length - 1) : payload.length - 1
+      const slice = payload.subarray(start, end + 1)
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+        'Content-Length': slice.length,
+        'X-Review-Preview': '0'
+      })
+      res.end(slice)
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: url }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  for (let i = 0; i < 6; i += 1) {
+    const chunk = await worker.request('review.mediaChunk', {
+      absPath: '/virtual/not-on-disk.mp4',
+      offset: i * 1024,
+      length: 1024,
+      quality: 'original'
+    })
+    assert.equal(chunk.ok, true)
+    assert.equal(chunk.bytesRead, 1024)
+  }
+
+  // All 6 sequential chunks reused the exact same keep-alive TCP socket (no Connection: close)
+  assert.equal(observedSockets.size, 1)
+  assert.ok(observedConnHeaders.every((h) => h.toLowerCase() !== 'close'))
+  await worker.deactivate()
+})
+
+test('Item 375: parallel 4-way chunk fetcher, abort cancellation, LRU 12-item/40MB cache, and next-3 prefetch selection', async () => {
+  // 1. Parallel 4-way chunking: chunk 0 first, then remaining 8 chunks at concurrency=4, out-of-order reassembly
+  const chunkSize = 1024
+  const totalChunks = 9
+  const fullBuf = Buffer.alloc(chunkSize * totalChunks)
+  for (let i = 0; i < fullBuf.length; i += 1) fullBuf[i] = i % 251
+
+  let inflight = 0
+  let maxInflight = 0
+  let chunk0Finished = false
+  let nonZeroStartedBeforeChunk0 = false
+  const progressEvents: Array<[number, number, boolean]> = []
+
+  const mockFetchChunk = async (input: ReviewMediaChunkInput): Promise<ReviewMediaChunkResponse> => {
+    if (input.offset > 0 && !chunk0Finished) {
+      nonZeroStartedBeforeChunk0 = true
+    }
+    inflight += 1
+    if (inflight > maxInflight) maxInflight = inflight
+    // Deliberately reverse latency so later chunks resolve BEFORE earlier ones
+    const chunkIdx = Math.floor(input.offset / chunkSize)
+    const delayMs = input.offset === 0 ? 10 : Math.max(2, (totalChunks - chunkIdx) * 4)
+    await new Promise((r) => setTimeout(r, delayMs))
+    inflight -= 1
+    if (input.offset === 0) chunk0Finished = true
+
+    const slice = fullBuf.subarray(input.offset, Math.min(fullBuf.length, input.offset + (input.length || chunkSize)))
+    return {
+      ok: true,
+      base64: slice.toString('base64'),
+      start: input.offset,
+      end: input.offset + slice.length - 1,
+      bytesRead: slice.length,
+      totalSize: fullBuf.length,
+      contentType: 'video/mp4',
+      done: input.offset + slice.length >= fullBuf.length,
+      statusCode: 206,
+      previewActive: input.quality === 'preview'
+    }
+  }
+
+  const res = await fetchMediaChunksParallel({
+    absPath: '/remote/test.mp4',
+    quality: 'preview',
+    chunkBytes: chunkSize,
+    concurrency: 4,
+    fetchChunk: mockFetchChunk,
+    decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64')),
+    onProgress: (loaded, total, previewActive) => {
+      progressEvents.push([loaded, total, previewActive])
+    }
+  })
+
+  assert.equal(nonZeroStartedBeforeChunk0, false)
+  assert.equal(maxInflight, 4)
+  assert.equal(res.previewActive, true)
+  assert.equal(res.totalBytes, fullBuf.length)
+  assert.deepEqual(Buffer.concat(res.chunks), fullBuf)
+  assert.equal(progressEvents[progressEvents.length - 1]?.[0], fullBuf.length)
+  assert.equal(progressEvents[progressEvents.length - 1]?.[2], true)
+
+  // 2. Abort cancellation stops issuing further chunks cleanly
+  let abortNow = false
+  let abortedCalls = 0
+  let caughtAbort = false
+  try {
+    await fetchMediaChunksParallel({
+      absPath: '/remote/abort.mp4',
+      quality: 'preview',
+      chunkBytes: chunkSize,
+      concurrency: 4,
+      fetchChunk: async (inp) => {
+        abortedCalls += 1
+        const r = await mockFetchChunk(inp)
+        if (inp.offset === 0) abortNow = true
+        return r
+      },
+      decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64')),
+      shouldAbort: () => abortNow
+    })
+  } catch (err) {
+    caughtAbort = err instanceof MediaLoadAbortedError
+  }
+  assert.equal(caughtAbort, true)
+  assert.equal(abortedCalls, 1)
+
+  // 3. LRU Cache: keyed by absPath::quality, enforces max 12 items & 40 MB budget, protects active keys, revokes evicted
+  const revoked: string[] = []
+  const cache = new MediaLruCache<string>({
+    maxItems: 12,
+    maxBytes: 40 * 1024 * 1024,
+    onEvict: (entry) => revoked.push(entry.value)
+  })
+  const keyPrev = mediaCacheKey('/v/1.mp4', 'preview')
+  const keyOrig = mediaCacheKey('/v/1.mp4', 'original')
+  assert.notEqual(keyPrev, keyOrig)
+
+  // Insert 13 small items while protecting item 1 -> item 2 (oldest unprotected) is evicted
+  const protectedKeys = new Set<string>([mediaCacheKey('/v/1.mp4', 'preview')])
+  for (let i = 1; i <= 13; i += 1) {
+    cache.set(
+      mediaCacheKey(`/v/${i}.mp4`, 'preview'),
+      `blob:${i}`,
+      1024 * 1024,
+      { previewActive: true, contentType: 'video/mp4' },
+      protectedKeys
+    )
+  }
+  assert.equal(cache.size, 12)
+  assert.equal(cache.has(mediaCacheKey('/v/1.mp4', 'preview')), true)
+  assert.equal(cache.has(mediaCacheKey('/v/2.mp4', 'preview')), false)
+  assert.deepEqual(revoked, ['blob:2'])
+
+  // Enforce 40 MB byte budget: inserting three 16 MB originals evicts oldest until <= 40 MB
+  cache.clear()
+  revoked.length = 0
+  const mb16 = 16 * 1024 * 1024
+  cache.set(mediaCacheKey('/big/1.mp4', 'original'), 'blob:big1', mb16, { previewActive: false, contentType: 'video/mp4' })
+  cache.set(mediaCacheKey('/big/2.mp4', 'original'), 'blob:big2', mb16, { previewActive: false, contentType: 'video/mp4' })
+  cache.set(mediaCacheKey('/big/3.mp4', 'original'), 'blob:big3', mb16, { previewActive: false, contentType: 'video/mp4' })
+  assert.equal(cache.size, 2)
+  assert.ok(cache.bytes <= 40 * 1024 * 1024)
+  assert.deepEqual(revoked, ['blob:big1'])
+
+  // 4. Next-3 video prefetch target selection skips images & duplicates
+  const sampleItems: ReviewItem[] = [
+    { name: 'v1.mp4', batch: 'b', relPath: 'b/v1.mp4', absPath: '/p/v1.mp4', sizeMB: 10, mediaType: 'video' },
+    { name: 'img1.png', batch: 'b', relPath: 'b/img1.png', absPath: '/p/img1.png', sizeMB: 2, mediaType: 'image' },
+    { name: 'v2.mp4', batch: 'b', relPath: 'b/v2.mp4', absPath: '/p/v2.mp4', sizeMB: 10, mediaType: 'video' },
+    { name: 'v2_dup.mp4', batch: 'b', relPath: 'b/v2_dup.mp4', absPath: '/p/v2.mp4', sizeMB: 10, mediaType: 'video' },
+    { name: 'v3.mp4', batch: 'b', relPath: 'b/v3.mp4', absPath: '/p/v3.mp4', sizeMB: 10, mediaType: 'video' },
+    { name: 'v4.mp4', batch: 'b', relPath: 'b/v4.mp4', absPath: '/p/v4.mp4', sizeMB: 10, mediaType: 'video' },
+    { name: 'v5.mp4', batch: 'b', relPath: 'b/v5.mp4', absPath: '/p/v5.mp4', sizeMB: 10, mediaType: 'video' }
+  ]
+  const next3 = pickNextPrefetchVideos(sampleItems, 'b/v1.mp4', 3)
+  assert.deepEqual(
+    next3.map((x) => x.name),
+    ['v2.mp4', 'v3.mp4', 'v4.mp4']
+  )
+})
+
+test('R1 P1-4: pre-aborted and mid-flight aborted httpRequest reject cleanly without uncaughtException', async () => {
+  // 1. Pre-aborted AbortSignal must reject BEFORE creating request and emit zero uncaughtException
+  const acPre = new AbortController()
+  acPre.abort()
+  let preErr: unknown = null
+  try {
+    await workerModule.httpRequest('http://127.0.0.1:1/never-opened', {
+      signal: acPre.signal,
+      timeoutMs: 2000
+    })
+  } catch (err) {
+    preErr = err
+  }
+  assert.ok(preErr instanceof Error)
+  assert.match(preErr.message, /aborted/i)
+
+  // 2. Mid-flight abort against a stalling server rejects cleanly without uncaughtException
+  const hangUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((_req, _res) => {
+      // Intentionally never respond so AbortSignal cancels mid-flight
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}/hang`)
+    })
+  })
+
+  const acMid = new AbortController()
+  const reqPromise = workerModule.httpRequest(hangUrl, {
+    signal: acMid.signal,
+    timeoutMs: 10_000
+  })
+  setTimeout(() => acMid.abort(), 20)
+  let midErr: unknown = null
+  try {
+    await reqPromise
+  } catch (err) {
+    midErr = err
+  }
+  assert.ok(midErr instanceof Error)
+  assert.match(midErr.message, /aborted/i)
+  await new Promise((r) => setTimeout(r, 25))
+})
+
+test('R1 P2-1: fetchMediaChunksParallel settles immediately on AbortSignal without waiting for hung IPC', async () => {
+  const chunkSize = 1024
+  const ac = new AbortController()
+  const startedAt = Date.now()
+
+  const fetchHung = async (input: ReviewMediaChunkInput): Promise<ReviewMediaChunkResponse> => {
+    if (input.offset === 0) {
+      return {
+        ok: true,
+        base64: Buffer.alloc(chunkSize).toString('base64'),
+        start: 0,
+        end: chunkSize - 1,
+        bytesRead: chunkSize,
+        totalSize: chunkSize * 4,
+        contentType: 'video/mp4',
+        done: false,
+        statusCode: 206,
+        previewActive: true
+      }
+    }
+    // Simulate hung 35s IPC call that never resolves
+    return await new Promise<ReviewMediaChunkResponse>(() => {})
+  }
+
+  setTimeout(() => ac.abort(), 25)
+  let caught: unknown = null
+  try {
+    await fetchMediaChunksParallel({
+      absPath: '/remote/hung.mp4',
+      quality: 'preview',
+      chunkBytes: chunkSize,
+      concurrency: 4,
+      fetchChunk: fetchHung,
+      decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64')),
+      abortSignal: ac.signal
+    })
+  } catch (err) {
+    caught = err
+  }
+  const elapsedMs = Date.now() - startedAt
+  assert.ok(caught instanceof MediaLoadAbortedError)
+  assert.ok(elapsedMs < 500, `Expected immediate abort settlement (<500ms), took ${elapsedMs}ms`)
+})
+
+test('R1 P2-2: worker and fetchMediaChunksParallel reject truncated short reads and mid-transfer size changes', async () => {
+  // 1. Worker rejects 206 whose body length is shorter than Content-Range span
+  const truncUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((_req, res) => {
+      const partial = Buffer.from('ONLY_20_BYTES_HERE!!', 'utf8')
+      res.writeHead(206, {
+        'Content-Type': 'video/mp4',
+        'Content-Range': 'bytes 0-99/200',
+        'Content-Length': partial.length,
+        'X-Review-Preview': '1'
+      })
+      res.end(partial)
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: truncUrl }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  const badChunk = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/trunc.mp4',
+    offset: 0,
+    length: 100,
+    quality: 'original'
+  })
+  assert.equal(badChunk.ok, false)
+  assert.equal(badChunk.statusCode, 502)
+  await worker.deactivate()
+
+  // 2. fetchMediaChunksParallel rejects when chunk 1 is shorter than expected reqLen
+  const chunkSize = 1024
+  let truncErr: unknown = null
+  try {
+    await fetchMediaChunksParallel({
+      absPath: '/remote/shrunk.mp4',
+      quality: 'preview',
+      chunkBytes: chunkSize,
+      concurrency: 4,
+      fetchChunk: async (inp) => {
+        if (inp.offset === 0) {
+          return {
+            ok: true,
+            base64: Buffer.alloc(chunkSize).toString('base64'),
+            start: 0,
+            end: chunkSize - 1,
+            bytesRead: chunkSize,
+            totalSize: chunkSize * 2,
+            contentType: 'video/mp4',
+            done: false,
+            statusCode: 206,
+            previewActive: true
+          }
+        }
+        // Return only half of expected chunk 1
+        return {
+          ok: true,
+          base64: Buffer.alloc(chunkSize / 2).toString('base64'),
+          start: chunkSize,
+          end: chunkSize + chunkSize / 2 - 1,
+          bytesRead: chunkSize / 2,
+          totalSize: chunkSize * 2,
+          contentType: 'video/mp4',
+          done: true,
+          statusCode: 206,
+          previewActive: true
+        }
+      },
+      decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64'))
+    })
+  } catch (err) {
+    truncErr = err
+  }
+  assert.ok(truncErr instanceof Error)
+  assert.match(truncErr.message, /truncated/i)
+
+  // 3. fetchMediaChunksParallel rejects when totalSize drifts mid-transfer
+  let driftErr: unknown = null
+  try {
+    await fetchMediaChunksParallel({
+      absPath: '/remote/drift.mp4',
+      quality: 'preview',
+      chunkBytes: chunkSize,
+      concurrency: 4,
+      fetchChunk: async (inp) => ({
+        ok: true,
+        base64: Buffer.alloc(chunkSize).toString('base64'),
+        start: inp.offset,
+        end: inp.offset + chunkSize - 1,
+        bytesRead: chunkSize,
+        totalSize: inp.offset === 0 ? chunkSize * 2 : chunkSize * 3,
+        contentType: 'video/mp4',
+        done: inp.offset > 0,
+        statusCode: 206,
+        previewActive: true
+      }),
+      decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64'))
+    })
+  } catch (err) {
+    driftErr = err
+  }
+  assert.ok(driftErr instanceof Error)
+  assert.match(driftErr.message, /size changed/i)
+})
+
+test('R1 P2-3: MediaLruCache strictly enforces 40 MiB cap for oversized single items and saturated protected sets', () => {
+  const max40 = 40 * 1024 * 1024
+  const revoked: string[] = []
+  const cache = new MediaLruCache<string>({
+    maxItems: 12,
+    maxBytes: max40,
+    onEvict: (entry) => revoked.push(entry.value)
+  })
+
+  // 1. Single 45 MiB item exceeds 40 MiB cap -> rejected cleanly, cache stays <= 40 MiB
+  const storedHuge = cache.set(
+    mediaCacheKey('/huge.mp4', 'original'),
+    'blob:huge',
+    45 * 1024 * 1024,
+    { previewActive: false, contentType: 'video/mp4' }
+  )
+  assert.equal(storedHuge, false)
+  assert.equal(cache.size, 0)
+  assert.equal(cache.bytes, 0)
+
+  // 2. Protected 32 MiB + new 16 MiB = 48 MiB > 40 MiB -> skip caching new item rather than violating cap
+  const mb16 = 16 * 1024 * 1024
+  const kA = mediaCacheKey('/deckA.mp4', 'original')
+  const kB = mediaCacheKey('/deckB.mp4', 'original')
+  const kC = mediaCacheKey('/deckC.mp4', 'original')
+  assert.equal(cache.set(kA, 'blob:A', mb16, { previewActive: false, contentType: 'video/mp4' }), true)
+  assert.equal(cache.set(kB, 'blob:B', mb16, { previewActive: false, contentType: 'video/mp4' }), true)
+  const storedC = cache.set(
+    kC,
+    'blob:C',
+    mb16,
+    { previewActive: false, contentType: 'video/mp4' },
+    new Set([kA, kB])
+  )
+  assert.equal(storedC, false)
+  assert.equal(cache.size, 2)
+  assert.equal(cache.bytes, 32 * 1024 * 1024)
+  assert.ok(cache.bytes <= max40)
+  assert.deepEqual(revoked, [])
+})
+
+test('R2 P2-1: review.mediaAbort immediately destroys in-flight worker HTTP socket and fetchMediaChunksParallel notifies abort', async () => {
+  let reqReceivedResolve!: () => void
+  const reqReceived = new Promise<void>((r) => {
+    reqReceivedResolve = r
+  })
+  let serverSocketClosed = false
+
+  const hangUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((req, _res) => {
+      const sock = (req as unknown as { socket?: { on?: (ev: string, fn: () => void) => void } }).socket
+      sock?.on?.('close', () => {
+        serverSocketClosed = true
+      })
+      reqReceivedResolve()
+      // Intentionally hang response so review.mediaAbort must destroy the underlying socket
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: hangUrl }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const startedAt = Date.now()
+  const chunkPromise = worker.request('review.mediaChunk', {
+    absPath: '/virtual/hang-cancel.mp4',
+    offset: 0,
+    length: 4096,
+    quality: 'original',
+    requestId: 'req_r2_cancel_1'
+  })
+
+  await reqReceived
+  const abortRes = await worker.request('review.mediaAbort', { requestId: 'req_r2_cancel_1' })
+  assert.equal(abortRes.ok, true)
+  assert.equal(abortRes.aborted, 1)
+
+  const chunkRes = await chunkPromise
+  const elapsedMs = Date.now() - startedAt
+  assert.equal(chunkRes.ok, false)
+  assert.equal(chunkRes.statusCode, 499)
+  assert.ok(elapsedMs < 1000, `Expected immediate socket cancel (<1000ms), took ${elapsedMs}ms`)
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(serverSocketClosed, true)
+
+  // Verify fetchMediaChunksParallel invokes onAbortRequest(requestId) when AbortSignal fires
+  const abortedIds: string[] = []
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 15)
+  let gotAbortErr = false
+  try {
+    await fetchMediaChunksParallel({
+      absPath: '/virtual/hang.mp4',
+      quality: 'preview',
+      chunkBytes: 1024,
+      requestId: 'req_r2_panel_9',
+      abortSignal: ac.signal,
+      onAbortRequest: (rid) => abortedIds.push(rid),
+      fetchChunk: () => new Promise<ReviewMediaChunkResponse>(() => {}),
+      decodeBase64: (b64) => new Uint8Array(Buffer.from(b64, 'base64'))
+    })
+  } catch (err) {
+    gotAbortErr = err instanceof MediaLoadAbortedError
+  }
+  assert.equal(gotAbortErr, true)
+  assert.deepEqual(abortedIds, ['req_r2_panel_9'])
+
+  await worker.deactivate()
+})
+
+test('R2 P2-2: worker rejects HTTP 206 missing or mismatched Content-Range and local file short reads', async () => {
+  // 1. HTTP 206 with missing Content-Range or mismatched start offset -> 502 fail closed
+  const bad206Url = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const p = reqUrl.searchParams.get('path') || reqUrl.searchParams.get('p') || ''
+      const body = Buffer.from('0123456789', 'utf8')
+      if (p.includes('no-range-hdr')) {
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Length': body.length
+        })
+        res.end(body)
+        return
+      }
+      if (p.includes('wrong-offset')) {
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 10-19/100',
+          'Content-Length': body.length
+        })
+        res.end(body)
+        return
+      }
+      res.writeHead(404)
+      res.end('Not found')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: bad206Url }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const rMissing = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/no-range-hdr.mp4',
+    offset: 0,
+    length: 1024,
+    quality: 'original'
+  })
+  assert.equal(rMissing.ok, false)
+  assert.equal(rMissing.statusCode, 502)
+
+  const rWrongOff = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/wrong-offset.mp4',
+    offset: 0,
+    length: 1024,
+    quality: 'original'
+  })
+  assert.equal(rWrongOff.ok, false)
+  assert.equal(rWrongOff.statusCode, 502)
+
+  await worker.deactivate()
+  await new Promise<void>((resolve) => server!.close(() => resolve()))
+  server = undefined
+
+  // 2. Local direct disk short read fails closed with 502 instead of returning truncated bytes
+  const ws = makeTempDir('pod-r2-shortread-')
+  const localMp4 = path.join(ws, 'SHRINK.mp4')
+  fs.writeFileSync(localMp4, Buffer.alloc(4096))
+
+  const localUrl = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      if (reqUrl.pathname === '/api/items') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            items: [
+              {
+                name: 'SHRINK.mp4',
+                batch: 'phase3b_final',
+                relPath: 'phase3b_final/SHRINK.mp4',
+                absPath: localMp4,
+                sizeMB: 0.01
+              }
+            ],
+            decisions: {},
+            defectCatalog: [],
+            memory: null,
+            paths: {}
+          })
+        )
+        return
+      }
+      if (reqUrl.pathname === '/api/memory') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, analysis: null, negativeMemoryMd: '', skillProposalsMd: '', paths: {} }))
+        return
+      }
+      if (reqUrl.pathname === '/api/siblings') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, items: [] }))
+        return
+      }
+      res.writeHead(404)
+      res.end('Not found')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const localHost = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: localUrl }
+  })
+  const localWorker = await mountWorker(workerModule, { host: localHost })
+  const loaded = await localWorker.request('review.loadAll')
+  assert.equal(loaded.online, true)
+
+  const realOpen = fs.promises.open
+  const fsPromisesRec = fs.promises as unknown as { open: typeof fs.promises.open }
+  fsPromisesRec.open = (async (p: string, flags: string | number) => {
+    const realFh = await realOpen(p, flags)
+    let firstReadDone = false
+    return {
+      stat: () => realFh.stat(),
+      read: async (buf: Buffer, off: number, len: number, pos: number | null) => {
+        if (!firstReadDone) {
+          firstReadDone = true
+          // Return only half of requested bytes, then EOF on next call (simulating truncated/shrunk file)
+          return await realFh.read(buf, off, Math.min(512, len), pos)
+        }
+        return { bytesRead: 0, buffer: buf }
+      },
+      close: () => realFh.close()
+    }
+  }) as typeof fs.promises.open
+
+  try {
+    const shortRes = await localWorker.request('review.mediaChunk', {
+      absPath: localMp4,
+      offset: 0,
+      length: 4096,
+      quality: 'original'
+    })
+    assert.equal(shortRes.ok, false)
+    assert.equal(shortRes.statusCode, 502)
+  } finally {
+    fsPromisesRec.open = realOpen
+    await localWorker.deactivate()
+  }
+})
+
+test('R2 New P2: BlobUrlSlotTracker refcounts shared uncached Blob URLs and never revokes prematurely', () => {
+  const revoked: string[] = []
+  const cachedUrls = new Set<string>()
+  const tracker = new BlobUrlSlotTracker<'single' | 'compareA' | 'compareB'>({
+    onRevoke: (u) => revoked.push(u),
+    isCached: (u) => cachedUrls.has(u)
+  })
+
+  // 1. Same uncached URL bound in both single and compareB (refCount = 2)
+  tracker.bindSlot('single', '/big.mp4::original', 'blob:shared-big')
+  tracker.bindSlot('compareB', '/big.mp4::original', 'blob:shared-big')
+  assert.equal(tracker.refCount('blob:shared-big'), 2)
+
+  // Superseded late load calling releaseIfUnused must NOT revoke while still bound
+  assert.equal(tracker.releaseIfUnused('blob:shared-big'), false)
+  assert.deepEqual(revoked, [])
+
+  // Switching single to another item drops refCount 2 -> 1 -> STILL NOT revoked!
+  tracker.bindSlot('single', '/other.mp4::original', 'blob:other')
+  assert.equal(tracker.refCount('blob:shared-big'), 1)
+  assert.deepEqual(revoked, [])
+
+  // Unbinding compareB drops refCount 1 -> 0 -> NOW revoked cleanly once!
+  tracker.unbindSlot('compareB')
+  assert.equal(tracker.refCount('blob:shared-big'), 0)
+  assert.deepEqual(revoked, ['blob:shared-big'])
+
+  // 2. Cached URL is NOT revoked when unbound, and IS revoked once evicted from cache
+  cachedUrls.add('blob:cached')
+  tracker.bindSlot('compareA', '/c.mp4::preview', 'blob:cached')
+  tracker.unbindSlot('compareA')
+  assert.deepEqual(revoked, ['blob:shared-big'])
+  cachedUrls.delete('blob:cached')
+  assert.equal(tracker.releaseIfUnused('blob:cached'), true)
+  assert.deepEqual(revoked, ['blob:shared-big', 'blob:cached'])
+})
+
+test('R3 P2-1: review.mediaAbort arriving before settings resolve cancels cleanly without launching stale HTTP request', async () => {
+  let httpRequestsSeen = 0
+  const url = await new Promise<string>((resolve) => {
+    server = http.createServer((_req, res) => {
+      httpRequestsSeen += 1
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': 4 })
+      res.end('DATA')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  let releaseSettings!: () => void
+  const settingsGate = new Promise<void>((r) => {
+    releaseSettings = r
+  })
+  let settingsEntered!: () => void
+  const settingsStarted = new Promise<void>((r) => {
+    settingsEntered = r
+  })
+
+  // Directly activate worker with a custom async settings.get gate so we deterministically
+  // deliver review.mediaAbort WHILE getStudioUrl(orca) is awaiting settings.get!
+  const handlers = new Map<string, (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>>()
+  const fakeOrca = {
+    log: () => {},
+    settings: {
+      get: async () => {
+        settingsEntered()
+        await settingsGate
+        return url
+      },
+      set: async () => {},
+      onDidChange: () => ({ dispose: () => {} })
+    },
+    storage: {
+      get: async () => undefined,
+      set: async () => {},
+      delete: async () => {},
+      onDidChange: () => ({ dispose: () => {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown, ctx: { signal?: AbortSignal }) => Promise<unknown>) => {
+        handlers.set(name, fn)
+        return { dispose: () => handlers.delete(name) }
+      }
+    }
+  }
+  workerModule.default(fakeOrca as unknown as Parameters<typeof workerModule.default>[0])
+
+  try {
+    const mediaChunkHandler = handlers.get('review.mediaChunk')!
+    const mediaAbortHandler = handlers.get('review.mediaAbort')!
+    assert.ok(mediaChunkHandler)
+    assert.ok(mediaAbortHandler)
+
+    // Start mediaChunk — it registers requestId synchronously, then blocks inside settings.get()
+    const chunkPromise = mediaChunkHandler(
+      {
+        absPath: '/virtual/pre-settings-abort.mp4',
+        offset: 0,
+        length: 1024,
+        quality: 'original',
+        requestId: 'req_r3_presettings_1'
+      },
+      {}
+    ) as Promise<ReviewMediaChunkResponse>
+
+    await settingsStarted
+    // Abort BEFORE settings.get resolves!
+    const abortRes = (await mediaAbortHandler(
+      { requestId: 'req_r3_presettings_1' },
+      {}
+    )) as { ok: boolean; aborted: number }
+    assert.equal(abortRes.ok, true)
+    assert.equal(abortRes.aborted, 1)
+
+    releaseSettings()
+    const chunkRes = await chunkPromise
+    assert.equal(chunkRes.ok, false)
+    assert.equal(chunkRes.statusCode, 499)
+    assert.equal(httpRequestsSeen, 0, 'Must NEVER launch HTTP request after pre-settings abort!')
+  } finally {
+    workerModule.deactivate()
+  }
+})
+
+test('R3 P2-2: worker strictly rejects HTTP 206 oversized slice (1100 vs 1024) and unknown /* Content-Range total', async () => {
+  const url = await new Promise<string>((resolve) => {
+    server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const p = reqUrl.searchParams.get('path') || reqUrl.searchParams.get('p') || ''
+      if (p.includes('oversized-206')) {
+        const body = Buffer.alloc(1100)
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 0-1099/4096',
+          'Content-Length': body.length
+        })
+        res.end(body)
+        return
+      }
+      if (p.includes('star-total-206')) {
+        const body = Buffer.alloc(1024)
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 0-1023/*',
+          'Content-Length': body.length
+        })
+        res.end(body)
+        return
+      }
+      if (p.includes('short-slice-206')) {
+        // Server returns 500 bytes when 1024 were requested out of a 4096-byte file
+        const body = Buffer.alloc(500)
+        res.writeHead(206, {
+          'Content-Type': 'video/mp4',
+          'Content-Range': 'bytes 0-499/4096',
+          'Content-Length': body.length
+        })
+        res.end(body)
+        return
+      }
+      res.writeHead(404)
+      res.end('Not found')
+    })
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server!.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+
+  const host = mockHost({
+    capabilities: ['settings:own', 'storage:own'],
+    settings: { studioUrl: url }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const rOver = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/oversized-206.mp4',
+    offset: 0,
+    length: 1024,
+    quality: 'original'
+  })
+  assert.equal(rOver.ok, false)
+  assert.equal(rOver.statusCode, 502)
+
+  const rStar = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/star-total-206.mp4',
+    offset: 0,
+    length: 1024,
+    quality: 'original'
+  })
+  assert.equal(rStar.ok, false)
+  assert.equal(rStar.statusCode, 502)
+
+  const rShort = await worker.request('review.mediaChunk', {
+    absPath: '/virtual/short-slice-206.mp4',
+    offset: 0,
+    length: 1024,
+    quality: 'original'
+  })
+  assert.equal(rShort.ok, false)
+  assert.equal(rShort.statusCode, 502)
+
+  await worker.deactivate()
+})
+
+test('R3 P2-3: concurrent shared uncached Blob URL leases prevent stale consumer from revoking before active consumer binds', async () => {
+  const revoked: string[] = []
+  const tracker = new BlobUrlSlotTracker<'single' | 'compareB'>({
+    onRevoke: (u) => revoked.push(u),
+    isCached: () => false
+  })
+  const inflight = new Map<string, SharedInflightRecord>()
+
+  let resolveLoad!: (entry: MediaCacheEntry<string>) => void
+  const createShared = (onEntryReady: (e: MediaCacheEntry<string>) => void): SharedInflightRecord => ({
+    promise: new Promise<MediaCacheEntry<string>>((resolve) => {
+      resolveLoad = (e) => {
+        onEntryReady(e)
+        resolve(e)
+      }
+    }),
+    controller: new AbortController(),
+    requestId: 'req_shared_1',
+    waiters: 1
+  })
+
+  const key = mediaCacheKey('/oversized-50mb.mp4', 'original')
+  // Two concurrent consumers await the exact same uncached shared load
+  const pConsumer1Stale = runSharedLeasedBlobLoad(inflight, tracker, key, createShared)
+  const pConsumer2Active = runSharedLeasedBlobLoad(inflight, tracker, key, createShared)
+
+  const uncachedEntry: MediaCacheEntry<string> = {
+    key,
+    value: 'blob:oversized-50mb',
+    byteSize: 50 * 1024 * 1024,
+    previewActive: false,
+    contentType: 'video/mp4'
+  }
+  resolveLoad(uncachedEntry)
+
+  // Consumer 1 (stale) wakes up FIRST and immediately releases its lease WITHOUT binding
+  const res1 = await pConsumer1Stale
+  assert.equal(tracker.refCount('blob:oversized-50mb'), 2)
+  res1.releaseLease()
+  // Consumer 2's lease MUST still protect blob:oversized-50mb from premature revocation!
+  assert.equal(tracker.refCount('blob:oversized-50mb'), 1)
+  assert.deepEqual(revoked, [])
+
+  // Consumer 2 (active) wakes up NEXT, binds slot, then releases its handoff lease
+  const res2 = await pConsumer2Active
+  tracker.bindSlot('compareB', res2.entry.key, res2.entry.value)
+  res2.releaseLease()
+  assert.equal(tracker.refCount('blob:oversized-50mb'), 1)
+  assert.deepEqual(revoked, [])
+
+  // Once compareB finally unbinds, URL is cleanly revoked exactly once
+  tracker.unbindSlot('compareB')
+  assert.equal(tracker.refCount('blob:oversized-50mb'), 0)
+  assert.deepEqual(revoked, ['blob:oversized-50mb'])
 })
